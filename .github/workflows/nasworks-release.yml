@@ -1,0 +1,176 @@
+# NasWorks: build every new upstream release ourselves and prove it is the official one.
+#
+# Every 6 h (or by hand): newest RF1705 release tag → mirror the tag into this fork → run the repo's own
+# "Build starterless Cobalt" (gold, cobalt_ref = that tag's default) → "Package starterless Cobalt IPK" →
+# compare our youtube.leanback.v4 ipk with the official release asset (nasworks/compare_ipk.py) → list any
+# network host the new version adds → publish a release HERE with the ipk + VERIFY.txt + NEW_HOSTS.txt.
+# A MISMATCH is published as a PRE-release (the NAS never installs or offers it; it alerts instead).
+# The NAS (JavierBot cobalt_watch) picks up normal releases, puts them in our Homebrew Channel repo and
+# Telegrams the owner. Needs repo secret NASWORKS_PAT: fine-grained token for THIS repo only, with
+# Actions + Contents + Workflows read/write (pushing an upstream tag carries workflow files).
+name: NasWorks release
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream tag to build (empty = latest upstream release)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nasworks-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ secrets.NASWORKS_PAT }}
+      UP: RF1705/youtube-webos-cobalt-adfree
+      ME: ${{ github.repository }}
+    steps:
+      - name: Check out the NasWorks tools
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Pick the tag
+        id: pick
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN" || { echo "::error::secret NASWORKS_PAT is missing"; exit 1; }
+          tag="${{ inputs.tag }}"
+          [ -n "$tag" ] || tag=$(gh release view -R "$UP" --json tagName -q .tagName)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::unexpected tag '$tag'"; exit 1; }
+          if gh release view "$tag" -R "$ME" >/dev/null 2>&1; then
+            echo "$tag already built here — nothing to do"; echo "skip=1" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          prev=$(gh release list -R "$ME" --exclude-pre-releases --json tagName -q '.[0].tagName' 2>/dev/null || true)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"; echo "prev=$prev" >> "$GITHUB_OUTPUT"
+          echo "building $tag (previous release here: ${prev:-none})"
+
+      - name: Mirror the upstream tag into this fork
+        if: steps.pick.outputs.skip != '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=${{ steps.pick.outputs.tag }}
+          git fetch --no-tags "https://github.com/$UP.git" "refs/tags/$tag:refs/tags/$tag"
+          if git ls-remote --exit-code --tags "https://github.com/$ME.git" "refs/tags/$tag" >/dev/null; then
+            echo "tag already here"
+          else
+            git push "https://x-access-token:$GH_TOKEN@github.com/$ME.git" "refs/tags/$tag"
+          fi
+
+      - name: Build Cobalt (the repo's own workflow, gold)
+        id: build
+        if: steps.pick.outputs.skip != '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=${{ steps.pick.outputs.tag }}
+          ref=$(gh api "repos/$UP/contents/.github/workflows/build-starterless-cobalt.yml?ref=$tag" -q .content | base64 -d \
+                | awk '/cobalt_ref:/{f=1} f&&/default:/{print $2; exit}')
+          [ -n "$ref" ] || { echo "::error::no cobalt_ref default in $tag"; exit 1; }
+          echo "cobalt_ref=$ref" >> "$GITHUB_OUTPUT"
+          start=$(date -u +%FT%TZ)
+          gh workflow run build-starterless-cobalt.yml -R "$ME" --ref "$tag" -f cobalt_ref="$ref" -f build_type=gold -f build_parallel=4
+          id=""
+          for _ in $(seq 30); do
+            sleep 10
+            id=$(gh run list -R "$ME" --workflow build-starterless-cobalt.yml --branch "$tag" --event workflow_dispatch \
+                 --json databaseId,createdAt -q "[.[] | select(.createdAt >= \"$start\")][0].databaseId")
+            [ -n "$id" ] && break
+          done
+          [ -n "$id" ] || { echo "::error::build run did not appear"; exit 1; }
+          echo "run=$id" >> "$GITHUB_OUTPUT"; echo "build run $id (Cobalt $ref)"
+          gh run watch "$id" -R "$ME" --exit-status --interval 120 > /dev/null
+
+      - name: Package the ipks
+        id: pkg
+        if: steps.pick.outputs.skip != '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=${{ steps.pick.outputs.tag }}
+          start=$(date -u +%FT%TZ)
+          gh workflow run package-starterless-ipk.yml -R "$ME" --ref "$tag" \
+            -f cobalt_run_id=${{ steps.build.outputs.run }} -f version="${tag#v}" -f runtime_source_ref="$tag"
+          id=""
+          for _ in $(seq 30); do
+            sleep 10
+            id=$(gh run list -R "$ME" --workflow package-starterless-ipk.yml --branch "$tag" --event workflow_dispatch \
+                 --json databaseId,createdAt -q "[.[] | select(.createdAt >= \"$start\")][0].databaseId")
+            [ -n "$id" ] && break
+          done
+          [ -n "$id" ] || { echo "::error::package run did not appear"; exit 1; }
+          echo "run=$id" >> "$GITHUB_OUTPUT"
+          gh run watch "$id" -R "$ME" --exit-status --interval 30 > /dev/null
+          mkdir -p out official
+          gh run download "$id" -R "$ME" -D out
+          gh release download "$tag" -R "$UP" -p "youtube.leanback.v4_*_arm.ipk" -D official || true
+
+      - name: Verify against the official release + list new hosts
+        id: verify
+        if: steps.pick.outputs.skip != '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=${{ steps.pick.outputs.tag }}; prev=${{ steps.pick.outputs.prev }}
+          mkdir -p rel
+          ours=$(find out -name "youtube.leanback.v4_${tag#v}_arm.ipk" | head -1)
+          [ -n "$ours" ] || { echo "::error::our standard ipk is missing"; ls -R out; exit 1; }
+          cp "$ours" rel/; (cd rel && sha256sum "$(basename "$ours")" > "$(basename "$ours").sha256")
+          find out -name ipk-build.txt -exec cp {} rel/ \;
+          off=$(find official -name "youtube.leanback.v4_${tag#v}_arm.ipk" | head -1)
+          result=UNVERIFIED
+          if [ -n "$off" ]; then
+            if python3 nasworks/compare_ipk.py "$ours" "$off" > rel/VERIFY.txt; then result=IDENTICAL; else result=MISMATCH; fi
+          else
+            echo "official asset youtube.leanback.v4_${tag#v}_arm.ipk not found in $UP $tag" > rel/VERIFY.txt
+          fi
+          echo "RESULT: $result" >> rel/VERIFY.txt
+          git fetch -q --no-tags "https://github.com/$UP.git" "refs/tags/$tag:refs/tags/up-$tag"
+          base=""
+          if [ -n "$prev" ]; then git fetch -q --no-tags "https://github.com/$UP.git" "refs/tags/$prev:refs/tags/up-$prev" && base="up-$prev"; fi
+          if [ -n "$base" ]; then
+            git diff "$base" "up-$tag" -- webapp cobalt-patches cobalt-platform starterless-cobalt scripts \
+              | grep '^+' | grep -oE 'https?://[A-Za-z0-9.-]+' | sed -E 's#https?://##' | sort -u > added.txt || true
+            git diff "$base" "up-$tag" -- webapp cobalt-patches cobalt-platform starterless-cobalt scripts \
+              | grep '^-' | grep -oE 'https?://[A-Za-z0-9.-]+' | sed -E 's#https?://##' | sort -u > removed.txt || true
+            git grep -hoE 'https?://[A-Za-z0-9.-]+' "$base" -- webapp cobalt-patches cobalt-platform starterless-cobalt scripts \
+              | sed -E 's#https?://##' | sort -u > known.txt || true
+            comm -23 added.txt known.txt > NEW_HOSTS.txt || true
+            { echo "hosts in added lines that $prev never mentioned (vs $tag):"; cat NEW_HOSTS.txt; } > rel/NEW_HOSTS.txt
+          else
+            echo "no previous release here to compare with" > rel/NEW_HOSTS.txt
+          fi
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+          cat rel/VERIFY.txt rel/NEW_HOSTS.txt
+
+      - name: Publish the release here
+        if: steps.pick.outputs.skip != '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=${{ steps.pick.outputs.tag }}; result=${{ steps.verify.outputs.result }}
+          pre=""; [ "$result" = IDENTICAL ] || pre="--prerelease"
+          {
+            echo "NasWorks build of RF1705 $tag — **$result** vs the official release."
+            echo
+            echo "- Cobalt: \`${{ steps.build.outputs.cobalt_ref }}\` (gold), build run ${{ steps.build.outputs.run }}, package run ${{ steps.pkg.outputs.run }}"
+            echo "- New network hosts since ${{ steps.pick.outputs.prev || 'n/a' }}: $(grep -v '^hosts in' rel/NEW_HOSTS.txt | paste -sd ' ' - || true)"
+            echo
+            echo '```'; cat rel/VERIFY.txt; echo '```'
+          } > notes.md
+          gh release create "$tag" -R "$ME" --verify-tag $pre --title "$tag (NasWorks build, $result)" --notes-file notes.md rel/*
