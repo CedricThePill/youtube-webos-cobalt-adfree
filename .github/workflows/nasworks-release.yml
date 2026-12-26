@@ -79,8 +79,10 @@ jobs:
         run: |
           set -euo pipefail
           tag=${{ steps.pick.outputs.tag }}
+          # awk must read to the END: exiting at the match closes the pipe while base64 still writes, and with
+          # pipefail that kills the step ("base64: Broken pipe", 95 % of tries on ubuntu-26.04 / uutils).
           ref=$(gh api "repos/$UP/contents/.github/workflows/build-starterless-cobalt.yml?ref=$tag" -q .content | base64 -d \
-                | awk '/cobalt_ref:/{f=1} f&&/default:/{print $2; exit}')
+                | awk '/cobalt_ref:/{f=1} f&&/default:/&&!d{d=$2} END{print d}')
           [ -n "$ref" ] || { echo "::error::no cobalt_ref default in $tag"; exit 1; }
           echo "cobalt_ref=$ref" >> "$GITHUB_OUTPUT"
           start=$(date -u +%FT%TZ)
