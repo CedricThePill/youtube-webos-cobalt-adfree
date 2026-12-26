@@ -146,11 +146,13 @@ jobs:
           base=""
           if [ -n "$prev" ]; then git fetch -q --no-tags "https://github.com/$UP.git" "refs/tags/$prev:refs/tags/up-$prev" && base="up-$prev"; fi
           if [ -n "$base" ]; then
-            git diff "$base" "up-$tag" -- webapp cobalt-patches cobalt-platform starterless-cobalt scripts \
+            # Tests and licence texts are not in the ipk: their made-up addresses would hold back every release.
+            code=(webapp cobalt-patches cobalt-platform starterless-cobalt scripts ':!webapp/test' ':(exclude,glob)scripts/test-*' ':(exclude,glob)**/LICENSE*')
+            git diff "$base" "up-$tag" -- "${code[@]}" \
               | grep '^+' | grep -oE 'https?://[A-Za-z0-9.-]+' | sed -E 's#https?://##' | sort -u > added.txt || true
-            git diff "$base" "up-$tag" -- webapp cobalt-patches cobalt-platform starterless-cobalt scripts \
+            git diff "$base" "up-$tag" -- "${code[@]}" \
               | grep '^-' | grep -oE 'https?://[A-Za-z0-9.-]+' | sed -E 's#https?://##' | sort -u > removed.txt || true
-            git grep -hoE 'https?://[A-Za-z0-9.-]+' "$base" -- webapp cobalt-patches cobalt-platform starterless-cobalt scripts \
+            git grep -hoE 'https?://[A-Za-z0-9.-]+' "$base" -- "${code[@]}" \
               | sed -E 's#https?://##' | sort -u > known.txt || true
             comm -23 added.txt known.txt > NEW_HOSTS.txt || true
             { echo "hosts in added lines that $prev never mentioned (vs $tag):"; cat NEW_HOSTS.txt; } > rel/NEW_HOSTS.txt

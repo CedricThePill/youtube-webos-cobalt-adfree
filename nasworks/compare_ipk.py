@@ -7,14 +7,19 @@ plus at most MAX_STRAY other bytes in that library, each inside a small 32-bit o
 The linker may merge equal timestamps in another order, so the strings are compared as a sorted multiset.
 Known limit: a deliberate change of <= 8 small-valued bytes in libfdk-aac.so would pass (fuzz: 10/300 one-bit
 flips in its small-number tables look like a moved offset). Everything else must match exactly.
-Exit 1 = anything else differs (a file added/removed, changed, or a larger change in libfdk-aac.so).
+Two more differences are accepted only when elf_reorder.py can explain EVERY changed byte (v3.1.0, 2026-12-27):
+Cobalt's embedded web files packed in another order, and a different number of build times in libfdk-aac.so.
+Exit 1 = anything else differs (a file added/removed, changed, or any unexplained byte).
 Prints a short report either way.
 """
 import hashlib
 import io
 import re
+import struct
 import sys
 import tarfile
+
+import elf_reorder
 
 ALLOWED = "libfdk-aac.so"
 MAX_STRAY = 8
@@ -80,8 +85,17 @@ def main(ours, official):
                 if n is not None and n <= MAX_STRAY:
                     notes.append("%s: build timestamps only (+%d offset bytes)" % (name, n))
                     continue
-            problems.append("%s differs" % name)
-    same = len(set(a) & set(b)) - len([p for p in problems if p.endswith("differs")]) - len(notes)
+            explain = {"cobalt": elf_reorder.same_resources, ALLOWED: elf_reorder.same_but_shifted}.get(
+                name.rsplit("/", 1)[-1])
+            why = ""
+            if explain:
+                try:
+                    notes.append("%s: %s" % (name, explain(a[name], b[name])))
+                    continue
+                except (elf_reorder.Differs, IndexError, ValueError, KeyError, struct.error) as e:
+                    why = " (%s)" % e
+            problems.append("%s differs%s" % (name, why))
+    same = len(set(a) & set(b)) - len([p for p in problems if " differs" in p]) - len(notes)
     print("files: ours %d, official %d, byte-identical %d" % (len(a), len(b), same))
     for n in notes:
         print("ok    " + n)
