@@ -12,7 +12,7 @@ name: NasWorks release
 
 on:
   schedule:
-    - cron: "17 */6 * * *"
+    - cron: "47 */6 * * *"  # only a backup: the NAS starts builds itself (cobalt_watch.py)
   workflow_dispatch:
     inputs:
       tag:
