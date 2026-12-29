@@ -7,14 +7,21 @@
    string block and moves what follows. same_but_shifted() rebuilds the old->new address map and checks that every
    changed word is a pointer that follows it.
 
+   The library also embeds ONE __DATE__; same_build_date() evens it out first (v3.2.2: built one day apart).
+
 Both return a short description, or raise Differs. Little-endian ARM32 ELF only.
 """
 import bisect
 import collections
+import datetime
 import re
 import struct
 
 TIME = re.compile(rb"\d\d:\d\d:\d\d\Z")
+
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+DATE = re.compile(rb"(?<=\0)(%s) ([ 123]\d) (20\d\d)(?=\0)" % "|".join(MONTHS).encode())
+MAX_DAYS = 60    # we build within hours or days of the official release
 
 
 class Differs(Exception):
@@ -182,6 +189,23 @@ def pieces(d, lo, hi):
             out.append((at, s))
         at += len(s) + 1
     return out
+
+
+def same_build_date(a, b):
+    """(a with b's build date, note). Only the single __DATE__ string of each file, at the same offset, may differ;
+    anything unusual leaves `a` as it is, so the comparison that follows refuses it."""
+    da, db = list(DATE.finditer(a)), list(DATE.finditer(b))
+    if len(da) != 1 or len(db) != 1 or da[0].start() != db[0].start() or da[0].group() == db[0].group():
+        return a, ""
+    try:
+        x, y = [datetime.date(int(m[3]), MONTHS.index(m[1].decode()) + 1, int(m[2])) for m in (da[0], db[0])]
+    except ValueError:                                         # e.g. Feb 31
+        return a, ""
+    # __DATE__ pads the day with a space, never a zero
+    if abs((x - y).days) > MAX_DAYS or any(m[2][:1] == b"0" for m in (da[0], db[0])):
+        return a, ""
+    s, e = da[0].span()
+    return a[:s] + db[0].group() + a[e:], "built %s, official %s; " % (x, y)
 
 
 def same_but_shifted(a, b):

@@ -9,6 +9,7 @@ Known limit: a deliberate change of <= 8 small-valued bytes in libfdk-aac.so wou
 flips in its small-number tables look like a moved offset). Everything else must match exactly.
 Two more differences are accepted only when elf_reorder.py can explain EVERY changed byte (v3.1.0, 2026-12-27):
 Cobalt's embedded web files packed in another order, and a different number of build times in libfdk-aac.so.
+libfdk-aac.so also embeds one build date (`__DATE__`): a different valid date, <= 60 days apart, is accepted (v3.2.2).
 Exit 1 = anything else differs (a file added/removed, changed, or any unexplained byte).
 Prints a short report either way.
 """
@@ -80,17 +81,19 @@ def main(ours, official):
         if name not in a or name not in b:
             problems.append("%s only in %s" % (name, "ours" if name in a else "official"))
         elif a[name] != b[name]:
+            mine, day = a[name], ""
             if name.endswith("/" + ALLOWED) or name == ALLOWED:
-                n = stray_bytes(a[name], b[name])
+                mine, day = elf_reorder.same_build_date(mine, b[name])
+                n = stray_bytes(mine, b[name])
                 if n is not None and n <= MAX_STRAY:
-                    notes.append("%s: build timestamps only (+%d offset bytes)" % (name, n))
+                    notes.append("%s: %sbuild timestamps only (+%d offset bytes)" % (name, day, n))
                     continue
             explain = {"cobalt": elf_reorder.same_resources, ALLOWED: elf_reorder.same_but_shifted}.get(
                 name.rsplit("/", 1)[-1])
             why = ""
             if explain:
                 try:
-                    notes.append("%s: %s" % (name, explain(a[name], b[name])))
+                    notes.append("%s: %s%s" % (name, day, explain(mine, b[name])))
                     continue
                 except (elf_reorder.Differs, IndexError, ValueError, KeyError, struct.error) as e:
                     why = " (%s)" % e
